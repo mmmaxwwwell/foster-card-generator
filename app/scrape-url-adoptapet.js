@@ -11,6 +11,7 @@ if (process.env.E2E_PROXY_SERVER) {
         const { setGlobalDispatcher, ProxyAgent } = require('undici');
         setGlobalDispatcher(new ProxyAgent({
             uri: process.env.E2E_PROXY_SERVER,
+            // nosemgrep: problem-based-packs.insecure-transport.js-node.bypass-tls-verification.bypass-tls-verification -- Only active when E2E_PROXY_SERVER env var is set (test harness opt-in); production paths never set this var.
             requestTls: { rejectUnauthorized: false },
         }));
     } catch (err) {
