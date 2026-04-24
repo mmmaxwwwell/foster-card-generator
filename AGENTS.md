@@ -164,6 +164,44 @@ const result = await ipcRenderer.invoke('action-name', data);
 6. Run `npm run build:win` for Windows installer (same command used in CI)
 7. Verify build artifacts exist in `dist/` folder
 8. Test on clean Windows install
+9. Check GitHub **Security → Code scanning** tab — no new high/critical findings introduced since last release
+10. Run `npm run security` locally and review `test-logs/security/` for any regressions
+
+## CI/CD and Security Scanning
+
+Three GitHub Actions workflows run on every PR and push to `main`:
+
+| Workflow | Trigger | Purpose |
+|----------|---------|---------|
+| `ci.yml` | PR + push | Security scans, Linux/Windows debug builds, E2E tests |
+| `codeql.yml` | PR + push + weekly cron | Deep JS/TS dataflow analysis (security-extended queries) |
+| `scorecard.yml` | push to main + weekly cron | OpenSSF supply-chain posture grading |
+| `release.yml` | push to main + tags | Release-only: signed builds, GitHub Releases |
+
+### Scanners in `ci.yml`
+
+| Scanner | Catches | Auth |
+|---------|---------|------|
+| **Trivy** | npm CVEs, SBOM (CycloneDX) | none |
+| **OSV-Scanner** | Supplemental CVE DB | none |
+| **Semgrep** | SAST patterns (`p/default`, `p/javascript`, `p/nodejs`, `p/secrets`) | none |
+| **Gitleaks** | Committed secrets | none |
+| **npm audit** | Ecosystem CVEs | none |
+| **GitHub Dependency Review** | Vulnerable deps introduced by PRs | none |
+| **Electronegativity** | Electron-specific misconfig (`nodeIntegration`, `contextIsolation`, CSP, etc.) | none |
+| **actionlint** | Workflow file syntax, action pin checks | none |
+| **Snyk** | Reachability-filtered CVEs + auto-fix PRs (public repo free tier) | `SNYK_TOKEN` secret |
+
+All SARIF-capable scanners upload to the repo's **Security → Code scanning** tab. The Snyk steps auto-skip when `SNYK_TOKEN` is unset.
+
+### Local scanning
+
+`npm run security` runs the same scanners locally, writing JSON output to `test-logs/security/`. Individual scanners are available as `npm run security:<scanner>` (trivy, semgrep, gitleaks, osv, audit, electronegativity, snyk). The devShell in `flake.nix` provides all scanner binaries, so `nix develop --command npm run security` is the standard entry point.
+
+### Suppressions
+
+- **Gitleaks** — `.gitleaks.toml` scopes scans away from `dist/` (build output) and `example page/` (scraped HTML test fixtures).
+- **Semgrep** — suppress individual findings with `// nosemgrep: <rule-id> -- <justification>` directly above the flagged line. Never suppress without a justification.
 
 ## Conventions
 
