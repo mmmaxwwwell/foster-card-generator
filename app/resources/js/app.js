@@ -6,36 +6,18 @@ const { useState, useEffect, useCallback, useContext, useRef, useMemo } = preact
 const html = htm.bind(h);
 
 // ============================================================
-// Node.js / Electron imports
+// Narrow capability surface exposed by app/preload.js over IPC.
+// No direct Node / Electron access in the renderer.
 // ============================================================
-const fs = require('fs');
-const path = require('path');
-const db = require('../db.js');
-const { ipcRenderer } = require('electron');
-const Handlebars = require('handlebars');
-const QRCode = require('qrcode');
+const api = window.electronAPI;
+const db = api.db;
+const Handlebars = window.Handlebars;
 
-// Card generation functions
-let generateCardFront = null;
-let generateCardBack = null;
-let generateFromTemplate = null;
-try {
-    const cardGen = require('../generate-card-cli.js');
-    generateCardFront = cardGen.generateCardFront;
-    generateCardBack = cardGen.generateCardBack;
-    generateFromTemplate = cardGen.generateFromTemplate;
-} catch (err) {
-    console.error('[App] Failed to load card generation module:', err.message);
+// Renderer-side card generation is an IPC call that returns
+// { outputPath, templateConfig } after the main process has run Puppeteer.
+async function generateCard(opts) {
+    return await api.card.generate(opts);
 }
-
-// ============================================================
-// Constants and Paths
-// ============================================================
-const APP_PATH = path.join(__dirname, '..', '..');
-let DB_DIR = null;
-let DB_PATH = null;
-let LOG_DIR = null;
-let LOG_FILE = null;
 
 // ============================================================
 // Logging
@@ -49,14 +31,9 @@ function log(...args) {
     ).join(' ');
     const timestamp = new Date().toISOString();
     logMessages.push(`[${timestamp}] ${message}`);
-    if (loggingReady && LOG_FILE) {
-        try {
-            let content = '';
-            try { content = fs.readFileSync(LOG_FILE, 'utf8'); } catch (e) {}
-            fs.writeFileSync(LOG_FILE, content + `[${timestamp}] ${message}\n`);
-        } catch (err) {
-            console.error('Log write failed:', err);
-        }
+    if (loggingReady) {
+        // Fire-and-forget; log persistence is a best-effort side channel.
+        api.fs.appendLog(`[${timestamp}] ${message}\n`).catch(() => {});
     }
     console.log(...args);
 }
@@ -115,34 +92,46 @@ async function fileToImageData(file) {
     };
 }
 
-function bufferToImageData(buffer, filePath) {
-    const ext = filePath.split('.').pop().toLowerCase();
-    const mimeTypes = {
-        'jpg': 'image/jpeg', 'jpeg': 'image/jpeg', 'png': 'image/png',
-        'gif': 'image/gif', 'webp': 'image/webp'
-    };
-    const mime = mimeTypes[ext] || 'image/jpeg';
-    let hexString = '';
-    for (let i = 0; i < buffer.length; i++) {
-        hexString += buffer[i].toString(16).padStart(2, '0');
-    }
-    const base64 = buffer.toString('base64');
-    return {
-        hex: hexString,
-        mime: mime,
-        path: path.basename(filePath),
-        dataUrl: `data:${mime};base64,${base64}`
-    };
+// getRescueLogoDataUrl: renderer-side rescues may carry a precomputed
+// `logoDataUrl` (set when loading) since we can't call Buffer.toString in the
+// sandboxed renderer. Fall back to null if absent.
+function getRescueLogoDataUrl(rescue) {
+    return rescue?.logoDataUrl || null;
 }
 
-function getRescueLogoDataUrl(rescue) {
-    if (!rescue) return null;
-    if (rescue.logo_data) {
-        const mimeType = rescue.logo_mime || (rescue.logo_path?.endsWith('.png') ? 'image/png' : 'image/jpeg');
-        const base64 = Buffer.from(rescue.logo_data).toString('base64');
-        return `data:${mimeType};base64,${base64}`;
+// Load a scraper-written temp image through the narrow fs IPC channel and
+// shape it like the legacy bufferToImageData result. Resolves to null if the
+// read fails so the caller can just fall through without an image.
+async function loadScraperTempImage(imagePath) {
+    if (!imagePath) return null;
+    try {
+        const res = await api.fs.readScraperTempImage(imagePath);
+        // Fire-and-forget cleanup; renderer doesn't need to wait.
+        api.fs.unlinkScraperTempImage(imagePath).catch(() => {});
+        return {
+            hex: res.hex,
+            mime: res.mime,
+            path: res.basename,
+            dataUrl: res.dataUrl,
+        };
+    } catch (err) {
+        console.error('Error loading scraped image:', err);
+        return null;
     }
-    return null;
+}
+
+// Augment rescues fetched from the DB with renderer-ready logoDataUrl fields.
+// Called once when loading a list, since we can't touch Buffer in the
+// sandbox and the renderer needs data URLs for <img> tags.
+async function hydrateRescuesWithLogos(rescues) {
+    await Promise.all(rescues.map(async (r) => {
+        try {
+            r.logoDataUrl = r.logo_data ? await db.getRescueLogoAsDataUrl(r.id) : null;
+        } catch (_) {
+            r.logoDataUrl = null;
+        }
+    }));
+    return rescues;
 }
 
 // ============================================================
@@ -457,7 +446,7 @@ function AIEditImageModal({ isOpen, onClose, imageUrl, onSave }) {
             return;
         }
 
-        const apiKey = db.getSetting('openai_api_key');
+        const apiKey = await db.getSetting('openai_api_key');
         if (!apiKey) {
             showToast('Please set your OpenAI API key in Settings first.', 'error');
             return;
@@ -1045,14 +1034,14 @@ function ManualEntryModal({ isOpen, onClose, rescues, initialData, onSubmit }) {
         }
     }, [isOpen, initialData]);
 
-    const handleSubmit = () => {
+    const handleSubmit = async () => {
         const data = getFormData(formRef);
         if (!data) return;
 
         const imageToSave = imageData ? { hex: imageData.hex, mime: imageData.mime, path: imageData.path } : null;
 
         try {
-            db.createAnimal(data, imageToSave);
+            await db.createAnimal(data, imageToSave);
             showToast(`${data.name} created successfully!`);
             onClose();
             onSubmit();
@@ -1094,10 +1083,17 @@ function EditAnimalModal({ isOpen, onClose, animal, rescues, onSubmit, onDelete 
 
     // Load photo URLs when modal opens
     useEffect(() => {
-        if (isOpen && animal?.id) {
-            const urls = db.getAnimalPhotoUrls(animal.id);
-            setPhotoUrls(urls);
-        }
+        if (!(isOpen && animal?.id)) return;
+        let cancelled = false;
+        (async () => {
+            try {
+                const urls = await db.getAnimalPhotoUrls(animal.id);
+                if (!cancelled) setPhotoUrls(urls);
+            } catch (err) {
+                console.error('[EditAnimal] Failed to load photo urls:', err);
+            }
+        })();
+        return () => { cancelled = true; };
     }, [isOpen, animal?.id]);
 
     useEffect(() => {
@@ -1158,11 +1154,11 @@ function EditAnimalModal({ isOpen, onClose, animal, rescues, onSubmit, onDelete 
 
         setRescraping(true);
         try {
-            const ipcChannel = rescue.scraper_type === 'adoptapet'
-                ? 'scrape-animal-page-adoptapet'
-                : 'scrape-animal-page-wagtopia';
+            const scrapeFn = rescue.scraper_type === 'adoptapet'
+                ? api.scrape.animalPageAdoptapet
+                : api.scrape.animalPageWagtopia;
 
-            const result = await ipcRenderer.invoke(ipcChannel, url);
+            const result = await scrapeFn(url);
             if (!result.success) throw new Error(result.error);
 
             const scrapedData = result.data;
@@ -1208,12 +1204,12 @@ function EditAnimalModal({ isOpen, onClose, animal, rescues, onSubmit, onDelete 
 
             // Update attributes if present
             if (scrapedData.attributes && scrapedData.attributes.length > 0) {
-                db.updateAnimalAttributes(animal.id, scrapedData.attributes);
+                await db.updateAnimalAttributes(animal.id, scrapedData.attributes);
             }
 
             // Update photo URLs if present
             if (scrapedData.photoUrls && scrapedData.photoUrls.length > 0) {
-                db.updateAnimalPhotoUrls(animal.id, scrapedData.photoUrls);
+                await db.updateAnimalPhotoUrls(animal.id, scrapedData.photoUrls);
                 setPhotoUrls(scrapedData.photoUrls);
             }
 
@@ -1228,7 +1224,7 @@ function EditAnimalModal({ isOpen, onClose, animal, rescues, onSubmit, onDelete 
     // Ref to track bio textarea value
     const bioRef = useRef(null);
 
-    const handleSave = () => {
+    const handleSave = async () => {
         const data = getFormData(formRef, false); // Don't include bio from form
         if (!data || !animal) return;
 
@@ -1238,7 +1234,7 @@ function EditAnimalModal({ isOpen, onClose, animal, rescues, onSubmit, onDelete 
         const imageToSave = imageData ? { hex: imageData.hex, mime: imageData.mime, path: imageData.path } : null;
 
         try {
-            db.updateAnimal(animal.id, data, imageToSave);
+            await db.updateAnimal(animal.id, data, imageToSave);
             showToast(`${data.name} updated successfully!`);
             onClose();
             onSubmit();
@@ -1247,12 +1243,12 @@ function EditAnimalModal({ isOpen, onClose, animal, rescues, onSubmit, onDelete 
         }
     };
 
-    const handleDelete = () => {
+    const handleDelete = async () => {
         if (!animal) return;
         if (!confirm(`Are you sure you want to delete ${animal.name}? This cannot be undone.`)) return;
 
         try {
-            db.deleteAnimal(animal.id);
+            await db.deleteAnimal(animal.id);
             showToast(`${animal.name} deleted successfully!`);
             onClose();
             onDelete();
@@ -1344,14 +1340,14 @@ function EditAttributesModal({ isOpen, onClose, animalId, animalName, onSave }) 
 
     const handleGenerateWithAI = async () => {
         // Get the API key from settings
-        const apiKey = db.getSetting('openai_api_key');
+        const apiKey = await db.getSetting('openai_api_key');
         if (!apiKey) {
             showToast('Please set your OpenAI API key in Settings first.', 'error');
             return;
         }
 
         // Get the animal's bio
-        const animal = db.getAnimalById(animalId);
+        const animal = await db.getAnimalById(animalId);
         if (!animal || !animal.bio) {
             showToast('This animal has no bio to generate attributes from.', 'error');
             return;
@@ -1422,19 +1418,24 @@ function EditAttributesModal({ isOpen, onClose, animalId, animalName, onSave }) 
 
     useEffect(() => {
         if (!isOpen || !animalId) return;
+        let cancelled = false;
         setLoading(true);
-        try {
-            const attrs = db.getAnimalAttributes(animalId);
-            // Ensure we have an array of 16 slots (empty strings for unfilled)
-            const padded = [...attrs];
-            while (padded.length < 16) padded.push('');
-            setAttributes(padded);
-        } catch (err) {
-            showToast(`Error loading attributes: ${err.message}`, 'error');
-            setAttributes(Array(16).fill(''));
-        } finally {
-            setLoading(false);
-        }
+        (async () => {
+            try {
+                const attrs = await db.getAnimalAttributes(animalId);
+                if (cancelled) return;
+                const padded = [...attrs];
+                while (padded.length < 16) padded.push('');
+                setAttributes(padded);
+            } catch (err) {
+                if (cancelled) return;
+                showToast(`Error loading attributes: ${err.message}`, 'error');
+                setAttributes(Array(16).fill(''));
+            } finally {
+                if (!cancelled) setLoading(false);
+            }
+        })();
+        return () => { cancelled = true; };
     }, [isOpen, animalId]);
 
     const handleChange = (index, value) => {
@@ -1472,16 +1473,10 @@ function EditAttributesModal({ isOpen, onClose, animalId, animalName, onSave }) 
         });
     };
 
-    const handleSave = () => {
+    const handleSave = async () => {
         try {
-            // Filter out empty strings and save
             const cleanAttrs = attributes.filter(a => a.trim());
-            console.log(`[handleSave] Saving attributes for animal ID ${animalId}:`, cleanAttrs);
-            const result = db.updateAnimalAttributes(animalId, cleanAttrs);
-            console.log(`[handleSave] Save result:`, result);
-            // Verify it was saved by reading it back
-            const verification = db.getAnimalAttributes(animalId);
-            console.log(`[handleSave] Verification read-back:`, verification);
+            await db.updateAnimalAttributes(animalId, cleanAttrs);
             showToast('Attributes saved successfully!');
             onSave && onSave();
             onClose();
@@ -1576,14 +1571,14 @@ function SelectFromSiteModal({ isOpen, onClose, selectedRescue, onImportComplete
 
         (async () => {
             try {
-                const rescue = db.getRescueByScraperType(selectedRescue);
+                const rescue = await db.getRescueByScraperType(selectedRescue);
                 if (!rescue) throw new Error(`Rescue not found for scraper type: ${selectedRescue}`);
 
-                const ipcChannel = selectedRescue === 'adoptapet'
-                    ? 'scrape-animal-list-adoptapet'
-                    : 'scrape-animal-list-wagtopia';
+                const listFn = selectedRescue === 'adoptapet'
+                    ? api.scrape.animalListAdoptapet
+                    : api.scrape.animalListWagtopia;
 
-                const result = await ipcRenderer.invoke(ipcChannel, rescue.org_id);
+                const result = await listFn(rescue.org_id);
                 if (!result.success) throw new Error(result.error);
 
                 setAnimals(result.data);
@@ -1629,30 +1624,17 @@ function SelectFromSiteModal({ isOpen, onClose, selectedRescue, onImportComplete
             setImportStatus(`Importing ${i + 1}/${urls.length}: ${animalName}`);
 
             try {
-                const ipcChannel = selectedRescue === 'adoptapet'
-                    ? 'scrape-animal-page-adoptapet'
-                    : 'scrape-animal-page-wagtopia';
+                const scrapeFn = selectedRescue === 'adoptapet'
+                    ? api.scrape.animalPageAdoptapet
+                    : api.scrape.animalPageWagtopia;
 
-                const result = await ipcRenderer.invoke(ipcChannel, url);
+                const result = await scrapeFn(url);
                 if (!result.success) throw new Error(result.error);
 
                 const scrapedData = result.data;
-                let imageData = null;
+                const imageData = await loadScraperTempImage(scrapedData.imagePath);
 
-                if (scrapedData.imagePath) {
-                    try {
-                        const imagePath = path.isAbsolute(scrapedData.imagePath)
-                            ? scrapedData.imagePath
-                            : path.join(APP_PATH, scrapedData.imagePath);
-                        const buffer = fs.readFileSync(imagePath);
-                        imageData = bufferToImageData(buffer, imagePath);
-                        fs.unlinkSync(imagePath);
-                    } catch (imgErr) {
-                        console.error('Error loading image:', imgErr);
-                    }
-                }
-
-                const rescue = db.getRescueByScraperType(selectedRescue);
+                const rescue = await db.getRescueByScraperType(selectedRescue);
                 const animalData = {
                     name: scrapedData.name,
                     breed: scrapedData.breed,
@@ -1672,7 +1654,7 @@ function SelectFromSiteModal({ isOpen, onClose, selectedRescue, onImportComplete
                     photoUrls: scrapedData.photoUrls || []
                 };
 
-                db.createAnimal(animalData, imageData ? { hex: imageData.hex, mime: imageData.mime, path: imageData.path } : null);
+                await db.createAnimal(animalData, imageData ? { hex: imageData.hex, mime: imageData.mime, path: imageData.path } : null);
                 successCount++;
             } catch (err) {
                 console.error(`Error importing ${animalName}:`, err);
@@ -1782,7 +1764,7 @@ function DeleteMultipleModal({ isOpen, onClose, animals, onDeleteComplete }) {
 
         setDeleting(true);
         try {
-            const { successCount, failCount } = db.deleteAnimals(Array.from(selectedIds));
+            const { successCount, failCount } = await db.deleteAnimals(Array.from(selectedIds));
             const message = `Deleted ${successCount} animal${successCount !== 1 ? 's' : ''}${failCount > 0 ? `, ${failCount} failed` : ''}`;
             showToast(message, failCount > 0 ? 'error' : 'success');
             onClose();
@@ -1990,7 +1972,7 @@ function PrintSettingsModal({ isOpen, onClose, filePath, onPrintComplete, templa
     const loadPrinters = async (selectDefault = true) => {
         setLoading(true);
         try {
-            const result = await ipcRenderer.invoke('get-printers');
+            const result = await api.printing.getPrinters();
             if (result.success) {
                 setPrinters(result.printers);
                 if (selectDefault) {
@@ -2021,7 +2003,7 @@ function PrintSettingsModal({ isOpen, onClose, filePath, onPrintComplete, templa
         }
         (async () => {
             try {
-                const result = await ipcRenderer.invoke('get-print-profiles', selectedPrinter);
+                const result = await api.printing.getPrintProfiles(selectedPrinter);
                 if (result.success) {
                     setProfiles(result.profiles);
                     const defaultProfile = result.profiles.find(p => p.is_default);
@@ -2079,7 +2061,7 @@ function PrintSettingsModal({ isOpen, onClose, filePath, onPrintComplete, templa
                 pageHeightInches: effectiveTemplateConfig?.pageHeightInches
             };
 
-            const result = await ipcRenderer.invoke('print-image', effectiveFilePath, printOptions);
+            const result = await api.printing.printImage(effectiveFilePath, printOptions);
             if (result.success) {
                 showToast('Sent to printer!', 'success');
                 if (!inQueueMode) {
@@ -2304,7 +2286,7 @@ function PrintSettingsModal({ isOpen, onClose, filePath, onPrintComplete, templa
                 onSave=${() => {
                     // Reload profiles
                     if (selectedPrinter) {
-                        ipcRenderer.invoke('get-print-profiles', selectedPrinter).then(result => {
+                        api.printing.getPrintProfiles(selectedPrinter).then(result => {
                             if (result.success) setProfiles(result.profiles);
                         });
                     }
@@ -2342,7 +2324,7 @@ function ManageProfilesModal({ isOpen, onClose, printers, selectedPrinter: initi
         if (!selectedPrinter) return;
         setLoading(true);
         try {
-            const result = await ipcRenderer.invoke('get-print-profiles', selectedPrinter);
+            const result = await api.printing.getPrintProfiles(selectedPrinter);
             if (result.success) setProfiles(result.profiles);
         } catch (err) {
             console.error('Error loading profiles:', err);
@@ -2353,7 +2335,7 @@ function ManageProfilesModal({ isOpen, onClose, printers, selectedPrinter: initi
 
     const handleSetDefault = async (profileId) => {
         try {
-            const result = await ipcRenderer.invoke('set-default-print-profile', profileId);
+            const result = await api.printing.setDefaultPrintProfile(profileId);
             if (result.success) {
                 showToast('Default profile updated!', 'success');
                 loadProfiles();
@@ -2368,7 +2350,7 @@ function ManageProfilesModal({ isOpen, onClose, printers, selectedPrinter: initi
     const handleDelete = async (profileId) => {
         if (!confirm('Are you sure you want to delete this profile?')) return;
         try {
-            const result = await ipcRenderer.invoke('delete-print-profile', profileId);
+            const result = await api.printing.deletePrintProfile(profileId);
             if (result.success) {
                 showToast('Profile deleted!', 'success');
                 loadProfiles();
@@ -2385,7 +2367,7 @@ function ManageProfilesModal({ isOpen, onClose, printers, selectedPrinter: initi
         if (!profile) return;
 
         try {
-            const result = await ipcRenderer.invoke('save-print-profile', {
+            const result = await api.printing.savePrintProfile({
                 ...profile,
                 id: null,
                 name: `${profile.name} (Copy)`,
@@ -2581,7 +2563,7 @@ function SaveProfileModal({ isOpen, onClose, printerName, profile, currentSettin
                 border_left: borderLeft ? parseFloat(borderLeft) : null
             };
 
-            const result = await ipcRenderer.invoke('save-print-profile', profileData);
+            const result = await api.printing.savePrintProfile(profileData);
             if (result.success) {
                 showToast(profile?.id ? 'Profile updated!' : 'Profile saved!', 'success');
                 onClose();
@@ -2599,7 +2581,7 @@ function SaveProfileModal({ isOpen, onClose, printerName, profile, currentSettin
     const handlePrintCalibration = async () => {
         try {
             showToast('Printing calibration test page...', 'success');
-            const result = await ipcRenderer.invoke('print-calibration-page', {
+            const result = await api.printing.printCalibrationPage({
                 printer: printerName,
                 showDialog: false,
                 paperSize,
@@ -2899,8 +2881,10 @@ function ManageRescuesModal({ isOpen, onClose, onUpdate }) {
         if (isOpen) loadRescues();
     }, [isOpen]);
 
-    const loadRescues = () => {
-        setRescues(db.getAllRescues());
+    const loadRescues = async () => {
+        const all = await db.getAllRescues();
+        await hydrateRescuesWithLogos(all);
+        setRescues(all);
     };
 
     const footer = html`
@@ -2914,10 +2898,8 @@ function ManageRescuesModal({ isOpen, onClose, onUpdate }) {
                     <div class="profile-empty">No rescue organizations found. Click "Add New Rescue" to create one.</div>
                 ` : rescues.map(rescue => {
                     let logoHtml = null;
-                    if (rescue.logo_data) {
-                        const mimeType = rescue.logo_mime || 'image/png';
-                        const base64 = Buffer.from(rescue.logo_data).toString('base64');
-                        logoHtml = html`<img src="data:${mimeType};base64,${base64}" style="width: 40px; height: 40px; object-fit: contain; margin-right: 12px; border-radius: 4px; background: #f5f5f5;" />`;
+                    if (rescue.logoDataUrl) {
+                        logoHtml = html`<img src=${rescue.logoDataUrl} style="width: 40px; height: 40px; object-fit: contain; margin-right: 12px; border-radius: 4px; background: #f5f5f5;" />`;
                     } else {
                         logoHtml = html`<div style="width: 40px; height: 40px; background: #f0f0f0; border-radius: 4px; margin-right: 12px; display: flex; align-items: center; justify-content: center; color: #999; font-size: 0.8rem;">Logo</div>`;
                     }
@@ -2980,10 +2962,13 @@ function EditRescueModal({ isOpen, onClose, rescue, onSave }) {
             setOrgId(rescue.org_id || '');
             setScraperType(rescue.scraper_type || '');
             setLogoData(null);
-            if (rescue.logo_data) {
-                const mimeType = rescue.logo_mime || 'image/png';
-                const base64 = Buffer.from(rescue.logo_data).toString('base64');
-                setLogoPreview(`data:${mimeType};base64,${base64}`);
+            if (rescue.logoDataUrl) {
+                setLogoPreview(rescue.logoDataUrl);
+            } else if (rescue.logo_data) {
+                // Fallback: fetch data URL from main since renderer can't Buffer.toString.
+                db.getRescueLogoAsDataUrl(rescue.id)
+                    .then((url) => setLogoPreview(url || null))
+                    .catch(() => setLogoPreview(null));
             } else {
                 setLogoPreview(null);
             }
@@ -3020,10 +3005,10 @@ function EditRescueModal({ isOpen, onClose, rescue, onSave }) {
             const logoToSave = logoData ? { hex: logoData.hex, mime: logoData.mime, path: logoData.path } : null;
 
             if (rescue?.id) {
-                db.updateRescue(rescue.id, rescueData, logoToSave);
+                await db.updateRescue(rescue.id, rescueData, logoToSave);
                 showToast(`${name} updated successfully!`);
             } else {
-                db.createRescue(rescueData, logoToSave);
+                await db.createRescue(rescueData, logoToSave);
                 showToast(`${name} created successfully!`);
             }
 
@@ -3036,12 +3021,12 @@ function EditRescueModal({ isOpen, onClose, rescue, onSave }) {
         }
     };
 
-    const handleDelete = () => {
+    const handleDelete = async () => {
         if (!rescue?.id) return;
         if (!confirm(`Are you sure you want to delete "${rescue.name}"?\n\nThis cannot be undone.`)) return;
 
         try {
-            db.deleteRescue(rescue.id);
+            await db.deleteRescue(rescue.id);
             showToast(`${rescue.name} deleted successfully!`);
             onClose();
             if (onSave) onSave();
@@ -3141,9 +3126,9 @@ function SettingsModal({ isOpen, onClose, printers, onUpdate, onEditTemplate }) 
         }
     }, [isOpen]);
 
-    const loadSettings = () => {
+    const loadSettings = async () => {
         try {
-            const key = db.getSetting('openai_api_key');
+            const key = await db.getSetting('openai_api_key');
             setOpenaiKey(key || '');
         } catch (err) {
             console.error('[Settings] Error loading settings:', err);
@@ -3153,7 +3138,7 @@ function SettingsModal({ isOpen, onClose, printers, onUpdate, onEditTemplate }) 
     const handleSaveApiKey = async () => {
         setSaving(true);
         try {
-            db.setSetting('openai_api_key', openaiKey);
+            await db.setSetting('openai_api_key', openaiKey);
             showToast('API key saved successfully!');
         } catch (err) {
             showToast(`Error saving API key: ${err.message}`, 'error');
@@ -3236,14 +3221,14 @@ function SettingsModal({ isOpen, onClose, printers, onUpdate, onEditTemplate }) 
                             >
                                 ${saving ? 'Saving...' : 'Save'}
                             </button>
-                            <a href="#" class="api-key-link" onClick=${(e) => { e.preventDefault(); require('electron').shell.openExternal('https://platform.openai.com/api-keys'); }}>Get an API key</a>
+                            <a href="#" class="api-key-link" onClick=${(e) => { e.preventDefault(); api.shell.openExternal('https://platform.openai.com/api-keys'); }}>Get an API key</a>
                         </div>
                     </div>
                 </div>
 
                 <div class="settings-list-item" onClick=${async () => {
                     if (!confirm('Delete the local database and start fresh? All saved animals, print profiles, and custom templates will be lost.')) return;
-                    const result = await ipcRenderer.invoke('delete-database-and-reload');
+                    const result = await api.app.deleteDatabaseAndReload();
                     if (!result.success) showToast(`Failed to reset database: ${result.error}`, 'error');
                 }}>
                     <div class="settings-list-item-header">
@@ -3290,8 +3275,8 @@ function ManageTemplatesModal({ isOpen, onClose, onEditTemplate }) {
         if (isOpen) loadTemplates();
     }, [isOpen]);
 
-    const loadTemplates = () => {
-        setTemplates(db.getAllTemplates());
+    const loadTemplates = async () => {
+        setTemplates(await db.getAllTemplates());
     };
 
     const footer = html`
@@ -3353,11 +3338,12 @@ const SAMPLE_SLUG_URL = 'https://www.wagtopia.com/search/pet?id=2553222';
 // Generate QR code data URL from a string (async)
 async function generateQRCodeDataUrl(text) {
     try {
-        return await QRCode.toDataURL(text, {
+        const res = await api.qr.toDataURL(text, {
             width: 200,
             margin: 1,
             color: { dark: '#000000', light: '#ffffff' }
         });
+        return res?.success ? res.dataUrl : null;
     } catch (err) {
         console.error('[Preview] QR code generation failed:', err);
         return null;
@@ -3451,15 +3437,33 @@ function TemplateEditorScreen({ template, onClose, onSave, onDuplicate }) {
     const isBuiltin = !!template?.is_builtin;
     const isNew = !template?.id;
 
-    // Load animals and rescues from database
+    // Load animals and rescues from database. Each animal is pre-fetched
+    // with its portrait data URL (since db calls are async now and we
+    // can't do them inline in render).
     useEffect(() => {
-        const animals = db.getAllAnimals();
-        const rescues = db.getAllRescues();
-        setDbAnimals(animals);
-        setDbRescues(rescues);
+        let cancelled = false;
+        (async () => {
+            try {
+                const [animals, rescues] = await Promise.all([
+                    db.getAllAnimals(),
+                    db.getAllRescues(),
+                ]);
+                await Promise.all(animals.map(async (a) => {
+                    a.portraitDataUrl = (await db.getImageAsDataUrl(a.id)) || null;
+                }));
+                await hydrateRescuesWithLogos(rescues);
+                if (cancelled) return;
+                setDbAnimals(animals);
+                setDbRescues(rescues);
+            } catch (err) {
+                console.error('[TemplateEditor] Failed to load DB entities:', err);
+            }
+        })();
+        return () => { cancelled = true; };
     }, []);
 
-    // Get current preview data based on selected animal (without QR code - that's async)
+    // Build preview data from the already-cached animal/rescue entities;
+    // no async DB calls here so the render path stays synchronous.
     const getPreviewData = () => {
         if (previewAnimalId === 'sample') {
             return { ...PREVIEW_SAMPLE_DATA };
@@ -3468,12 +3472,9 @@ function TemplateEditorScreen({ template, onClose, onSave, onDuplicate }) {
         if (!animal) return { ...PREVIEW_SAMPLE_DATA };
 
         const rescue = dbRescues.find(r => r.id === animal.rescue_id);
+        const portraitDataUrl = animal.portraitDataUrl || SAMPLE_PORTRAIT_SVG;
+        const logoDataUrl = rescue?.logoDataUrl || SAMPLE_LOGO_SVG;
 
-        // Get actual image data URLs from database
-        const portraitDataUrl = db.getImageAsDataUrl(animal.id) || SAMPLE_PORTRAIT_SVG;
-        const logoDataUrl = rescue ? (db.getRescueLogoAsDataUrl(rescue.id) || SAMPLE_LOGO_SVG) : SAMPLE_LOGO_SVG;
-
-        // Parse attributes JSON if it's a string
         let attributes = [];
         if (animal.attributes) {
             try {
@@ -3502,7 +3503,7 @@ function TemplateEditorScreen({ template, onClose, onSave, onDuplicate }) {
             rescueWebsite: rescue?.website || '',
             rescueLogo: rescue?.logo_path || '',
             logo: logoDataUrl,
-            qrcode: null, // Will be generated async
+            qrcode: null,
             bio: animal.bio || '',
             attributes: attributes
         };
@@ -3512,19 +3513,24 @@ function TemplateEditorScreen({ template, onClose, onSave, onDuplicate }) {
     const previewAnimalName = previewAnimalId === 'sample' ? 'Atticus (Sample)' : (dbAnimals.find(a => a.id === parseInt(previewAnimalId))?.name || 'Unknown');
 
     useEffect(() => {
-        if (template?.id) {
-            const fullTemplate = db.getTemplateById(template.id);
-            setName(fullTemplate?.name || '');
-            setDescription(fullTemplate?.description || '');
-            setHtmlTemplate(fullTemplate?.html_template || '');
-            setConfigStr(fullTemplate?.config ? JSON.stringify(fullTemplate.config, null, 2) : '{}');
-        } else {
+        setConfigError(null);
+        if (!template?.id) {
             setName('');
             setDescription('');
             setHtmlTemplate(getDefaultTemplateHtml());
             setConfigStr(JSON.stringify(getDefaultTemplateConfig(), null, 2));
+            return;
         }
-        setConfigError(null);
+        let cancelled = false;
+        (async () => {
+            const fullTemplate = await db.getTemplateById(template.id);
+            if (cancelled) return;
+            setName(fullTemplate?.name || '');
+            setDescription(fullTemplate?.description || '');
+            setHtmlTemplate(fullTemplate?.html_template || '');
+            setConfigStr(fullTemplate?.config ? JSON.stringify(fullTemplate.config, null, 2) : '{}');
+        })();
+        return () => { cancelled = true; };
     }, [template]);
 
     // Update preview iframe when template or preview animal changes
@@ -3611,10 +3617,10 @@ function TemplateEditorScreen({ template, onClose, onSave, onDuplicate }) {
             };
 
             if (template?.id && !isBuiltin) {
-                db.updateTemplate(template.id, templateData);
+                await db.updateTemplate(template.id, templateData);
                 showToast(`${name} updated successfully!`);
             } else {
-                db.createTemplate(templateData);
+                await db.createTemplate(templateData);
                 showToast(`${name} created successfully!`);
             }
 
@@ -3627,12 +3633,12 @@ function TemplateEditorScreen({ template, onClose, onSave, onDuplicate }) {
         }
     };
 
-    const handleDelete = () => {
+    const handleDelete = async () => {
         if (!template?.id || isBuiltin) return;
         if (!confirm(`Are you sure you want to delete "${template.name}"?\n\nThis cannot be undone.`)) return;
 
         try {
-            db.deleteTemplate(template.id);
+            await db.deleteTemplate(template.id);
             showToast(`${template.name} deleted successfully!`);
             if (onSave) onSave();
             onClose();
@@ -3641,12 +3647,10 @@ function TemplateEditorScreen({ template, onClose, onSave, onDuplicate }) {
         }
     };
 
-    const handleDuplicate = () => {
+    const handleDuplicate = async () => {
         if (!template?.id) return;
-        const fullTemplate = db.getTemplateById(template.id);
-
         try {
-            // Create a new template in the database
+            const fullTemplate = await db.getTemplateById(template.id);
             const templateData = {
                 name: (fullTemplate.name || 'Template') + ' (Copy)',
                 description: fullTemplate.description || null,
@@ -3655,17 +3659,14 @@ function TemplateEditorScreen({ template, onClose, onSave, onDuplicate }) {
                 is_builtin: false
             };
 
-            const result = db.createTemplate(templateData);
+            const result = await db.createTemplate(templateData);
             const newTemplateId = result.lastInsertRowid;
 
-            // Notify parent to reload templates
             if (onSave) onSave();
 
-            // Get the newly created template and open it for editing
-            const newTemplate = db.getTemplateById(newTemplateId);
+            const newTemplate = await db.getTemplateById(newTemplateId);
             showToast(`Template duplicated as "${templateData.name}". Opening for editing.`);
 
-            // Use onDuplicate callback to switch to the new template
             if (onDuplicate) {
                 onDuplicate(newTemplate);
             }
@@ -4062,8 +4063,8 @@ function App() {
     const showToast = useToast();
 
     // Load custom templates function (can be called to refresh)
-    const loadTemplates = () => {
-        const allTemplates = db.getAllTemplates();
+    const loadTemplates = async () => {
+        const allTemplates = await db.getAllTemplates();
         const custom = allTemplates.filter(t => !t.is_builtin);
         setCustomTemplates(custom);
     };
@@ -4073,16 +4074,14 @@ function App() {
         (async () => {
             try {
                 log('========== Electron app ready ==========');
-                const { dbDir, dbPath } = await db.initializeAsync();
-                DB_DIR = dbDir;
-                DB_PATH = dbPath;
-                LOG_DIR = DB_DIR;
-                LOG_FILE = path.join(DB_DIR, 'app.log');
+                // Main already initialized the DB; this is a no-op round-trip
+                // so the renderer can confirm the DB is open before loading.
+                const { dbPath } = await db.initializeAsync();
                 loggingReady = true;
-                log('[App] Database initialized at:', DB_PATH);
+                log('[App] Database initialized at:', dbPath);
                 await loadAnimals();
                 // Load custom templates (non-builtin) for printing
-                loadTemplates();
+                await loadTemplates();
             } catch (err) {
                 console.error('[App] Initialization error:', err);
                 setError(err.message);
@@ -4095,7 +4094,7 @@ function App() {
     useEffect(() => {
         (async () => {
             try {
-                const result = await ipcRenderer.invoke('get-printers');
+                const result = await api.printing.getPrinters();
                 if (result.success) setPrinters(result.printers);
             } catch (err) {
                 console.error('[App] Error loading printers:', err);
@@ -4138,13 +4137,14 @@ function App() {
     const loadAnimals = async () => {
         setLoading(true);
         try {
-            const allRescues = db.getAllRescues();
+            const allRescues = await db.getAllRescues();
+            await hydrateRescuesWithLogos(allRescues);
             setRescues(allRescues);
 
-            const allAnimals = db.getAllAnimals();
-            for (const animal of allAnimals) {
-                animal.imageDataUrl = db.getImageAsDataUrl(animal.id);
-            }
+            const allAnimals = await db.getAllAnimals();
+            await Promise.all(allAnimals.map(async (animal) => {
+                animal.imageDataUrl = await db.getImageAsDataUrl(animal.id);
+            }));
             setAnimals(allAnimals);
             setSubtitle(allAnimals.length > 0
                 ? `${allAnimals.length} animals available for adoption`
@@ -4159,47 +4159,15 @@ function App() {
     };
 
     const printCard = async (animal, side) => {
-        const rescue = db.getRescueById(animal.rescue_id || 1);
+        // Main process builds params (DB reads + image encoding) and runs
+        // Puppeteer. Renderer just passes IDs.
+        const { outputPath, templateConfig } = await generateCard({
+            animalId: animal.id,
+            rescueId: animal.rescue_id || 1,
+            side,
+        });
 
-        // Get image data URLs for templates
-        const portraitDataUrl = db.getImageAsDataUrl(animal.id);
-        const logoDataUrl = rescue ? db.getRescueLogoAsDataUrl(rescue.id) : null;
-
-        const params = {
-            name: animal.name,
-            breed: animal.breed,
-            ageShort: animal.age_short,
-            ageLong: animal.age_long,
-            size: animal.size,
-            gender: animal.gender,
-            shots: animal.shots,
-            housetrained: animal.housetrained,
-            kids: animal.kids,
-            dogs: animal.dogs,
-            cats: animal.cats,
-            slug: animal.slug,
-            portrait: portraitDataUrl || '',
-            rescueName: rescue?.name || 'Paws Rescue League',
-            rescueWebsite: rescue?.website || 'pawsrescueleague.org',
-            logo: logoDataUrl || ''
-        };
-
-        const generateFn = side === 'front' ? generateCardFront : generateCardBack;
-        const outputPath = await generateFn(params);
-
-        if (process.platform === 'win32') {
-            // Get template config for the print dialog
-            const templateName = side === 'front' ? 'card-front' : 'card-back';
-            let templateConfig = null;
-            try {
-                const template = db.getTemplateByName(templateName);
-                if (template && template.config) {
-                    templateConfig = template.config;
-                }
-            } catch (err) {
-                console.log('[App] Could not load template config:', err.message);
-            }
-
+        if (api.platform === 'win32') {
             return new Promise((resolve) => {
                 setPrintFilePath(outputPath);
                 setPrintTemplateConfig(templateConfig);
@@ -4213,7 +4181,7 @@ function App() {
                 setShowPrintSettings(true);
             });
         } else {
-            const result = await ipcRenderer.invoke('open-in-gimp', outputPath);
+            const result = await api.app.openInGimp(outputPath);
             if (!result.success) {
                 showToast('Could not launch GIMP. Is it installed?', 'error');
             }
@@ -4221,53 +4189,32 @@ function App() {
     };
 
     const generateCardsForAnimal = async (animal) => {
-        const rescue = db.getRescueById(animal.rescue_id || 1);
-        const portraitDataUrl = db.getImageAsDataUrl(animal.id);
-        const logoDataUrl = rescue ? db.getRescueLogoAsDataUrl(rescue.id) : null;
-
-        const params = {
-            name: animal.name,
-            breed: animal.breed,
-            ageShort: animal.age_short,
-            ageLong: animal.age_long,
-            size: animal.size,
-            gender: animal.gender,
-            shots: animal.shots,
-            housetrained: animal.housetrained,
-            kids: animal.kids,
-            dogs: animal.dogs,
-            cats: animal.cats,
-            slug: animal.slug,
-            portrait: portraitDataUrl || '',
-            rescueName: rescue?.name || 'Paws Rescue League',
-            rescueWebsite: rescue?.website || 'pawsrescueleague.org',
-            logo: logoDataUrl || ''
+        const front = await generateCard({
+            animalId: animal.id,
+            rescueId: animal.rescue_id || 1,
+            side: 'front',
+        });
+        const back = await generateCard({
+            animalId: animal.id,
+            rescueId: animal.rescue_id || 1,
+            side: 'back',
+        });
+        return {
+            frontPath: front.outputPath,
+            frontConfig: front.templateConfig,
+            backPath: back.outputPath,
+            backConfig: back.templateConfig,
         };
-
-        const frontPath = await generateCardFront(params);
-        const backPath = await generateCardBack(params);
-        return [frontPath, backPath];
-    };
-
-    const loadTemplateConfig = (side) => {
-        const templateName = side === 'front' ? 'card-front' : 'card-back';
-        try {
-            const template = db.getTemplateByName(templateName);
-            return template?.config || null;
-        } catch (err) {
-            console.log('[App] Could not load template config:', err.message);
-            return null;
-        }
     };
 
     const handlePrintMultiple = async (orderedAnimals) => {
-        if (process.platform === 'win32') {
+        if (api.platform === 'win32') {
             const items = [];
             for (const animal of orderedAnimals) {
                 showToast(`Generating cards for ${animal.name}...`);
-                const [frontPath, backPath] = await generateCardsForAnimal(animal);
-                items.push({ filePath: frontPath, templateConfig: loadTemplateConfig('front'), label: `front of ${animal.name}` });
-                items.push({ filePath: backPath, templateConfig: loadTemplateConfig('back'), label: `back of ${animal.name}` });
+                const { frontPath, frontConfig, backPath, backConfig } = await generateCardsForAnimal(animal);
+                items.push({ filePath: frontPath, templateConfig: frontConfig, label: `front of ${animal.name}` });
+                items.push({ filePath: backPath, templateConfig: backConfig, label: `back of ${animal.name}` });
             }
             setPrintQueue({ items });
             setPrintQueueIndex(0);
@@ -4278,11 +4225,11 @@ function App() {
         const allPaths = [];
         for (const animal of orderedAnimals) {
             showToast(`Generating cards for ${animal.name}...`);
-            const paths = await generateCardsForAnimal(animal);
-            allPaths.push(...paths);
+            const { frontPath, backPath } = await generateCardsForAnimal(animal);
+            allPaths.push(frontPath, backPath);
         }
         showToast('Launching GIMP...');
-        const result = await ipcRenderer.invoke('open-multiple-in-gimp', allPaths);
+        const result = await api.app.openMultipleInGimp(allPaths);
         if (!result.success) {
             showToast(`Could not open GIMP: ${result.error}`, 'error');
         } else {
@@ -4291,87 +4238,13 @@ function App() {
     };
 
     const printFlyer = async (animal) => {
-        const rescue = db.getRescueById(animal.rescue_id || 1);
+        const { outputPath, templateConfig } = await generateCard({
+            animalId: animal.id,
+            rescueId: animal.rescue_id || 1,
+            templateName: 'adoption-flyer',
+        });
 
-        // Get image data URLs for templates
-        const portraitDataUrl = db.getImageAsDataUrl(animal.id);
-        const logoDataUrl = rescue ? db.getRescueLogoAsDataUrl(rescue.id) : null;
-
-        // Get stored attributes, or build from animal data as fallback
-        let traits = db.getAnimalAttributes(animal.id);
-        console.log(`[printFlyer] Animal ID: ${animal.id}, Name: ${animal.name}, Traits from DB:`, traits);
-        if (!traits || traits.length === 0) {
-            console.log(`[printFlyer] No traits found for ${animal.name}, using fallback`);
-            // Fallback: build traits list from animal data for the flyer template
-            traits = [];
-            if (animal.breed) traits.push(animal.breed);
-            if (animal.age_long) traits.push(animal.age_long);
-            if (animal.size) traits.push(animal.size);
-            if (animal.gender) traits.push(animal.gender);
-            if (animal.shots) traits.push('Up to date on shots');
-            if (animal.housetrained) traits.push('Housetrained');
-            if (animal.kids === 1) traits.push('Good with kids');
-            if (animal.dogs === 1) traits.push('Good with dogs');
-            if (animal.cats === 1) traits.push('Good with cats');
-        }
-
-        const params = {
-            name: animal.name,
-            breed: animal.breed,
-            ageShort: animal.age_short,
-            ageLong: animal.age_long,
-            size: animal.size,
-            gender: animal.gender,
-            shots: animal.shots,
-            housetrained: animal.housetrained,
-            kids: animal.kids,
-            dogs: animal.dogs,
-            cats: animal.cats,
-            slug: animal.slug,
-            portrait: portraitDataUrl || '',
-            rescueName: rescue?.name || 'Paws Rescue League',
-            rescueWebsite: rescue?.website || 'pawsrescueleague.org',
-            logo: logoDataUrl || '',
-            // Add trait fields for the flyer template (up to 16)
-            trait1: traits[0] || '',
-            trait2: traits[1] || '',
-            trait3: traits[2] || '',
-            trait4: traits[3] || '',
-            trait5: traits[4] || '',
-            trait6: traits[5] || '',
-            trait7: traits[6] || '',
-            trait8: traits[7] || '',
-            trait9: traits[8] || '',
-            trait10: traits[9] || '',
-            trait11: traits[10] || '',
-            trait12: traits[11] || '',
-            trait13: traits[12] || '',
-            trait14: traits[13] || '',
-            trait15: traits[14] || '',
-            trait16: traits[15] || ''
-        };
-
-        // Get the adoption-flyer template from database
-        const template = db.getTemplateByName('adoption-flyer');
-        if (!template) {
-            throw new Error('Adoption flyer template not found. Please check your templates.');
-        }
-
-        const outputPath = await generateFromTemplate(template, params);
-
-        if (process.platform === 'win32') {
-            // Get template config for the print dialog
-            let templateConfig = null;
-            try {
-                if (template && template.config) {
-                    templateConfig = typeof template.config === 'string'
-                        ? JSON.parse(template.config)
-                        : template.config;
-                }
-            } catch (err) {
-                console.log('[App] Could not load template config:', err.message);
-            }
-
+        if (api.platform === 'win32') {
             return new Promise((resolve) => {
                 setPrintFilePath(outputPath);
                 setPrintTemplateConfig(templateConfig);
@@ -4385,7 +4258,7 @@ function App() {
                 setShowPrintSettings(true);
             });
         } else {
-            const result = await ipcRenderer.invoke('open-in-gimp', outputPath);
+            const result = await api.app.openInGimp(outputPath);
             if (!result.success) {
                 showToast('Could not launch GIMP. Is it installed?', 'error');
             }
@@ -4395,28 +4268,15 @@ function App() {
     const handleScrape = async (url) => {
         try {
             showToast('Scraping data from URL...');
-            const ipcChannel = selectedRescue === 'adoptapet'
-                ? 'scrape-animal-page-adoptapet'
-                : 'scrape-animal-page-wagtopia';
+            const scrapeFn = selectedRescue === 'adoptapet'
+                ? api.scrape.animalPageAdoptapet
+                : api.scrape.animalPageWagtopia;
 
-            const result = await ipcRenderer.invoke(ipcChannel, url);
+            const result = await scrapeFn(url);
             if (!result.success) throw new Error(result.error);
 
             const scrapedData = result.data;
-            let imageData = null;
-
-            if (scrapedData.imagePath) {
-                try {
-                    const imagePath = path.isAbsolute(scrapedData.imagePath)
-                        ? scrapedData.imagePath
-                        : path.join(APP_PATH, scrapedData.imagePath);
-                    const buffer = fs.readFileSync(imagePath);
-                    imageData = bufferToImageData(buffer, imagePath);
-                    fs.unlinkSync(imagePath);
-                } catch (imgErr) {
-                    console.error('Error loading scraped image:', imgErr);
-                }
-            }
+            const imageData = await loadScraperTempImage(scrapedData.imagePath);
 
             setManualEntryData({
                 ...scrapedData,
@@ -4468,85 +4328,16 @@ function App() {
         const animal = animals.find(a => a.id === animalId);
         if (!animal) return;
 
-        const template = db.getTemplateById(templateId);
-        if (!template) {
-            showToast('Template not found', 'error');
-            return;
-        }
-
         try {
-            showToast(`Generating ${template.name} for ${animal.name}...`);
+            showToast(`Generating template for ${animal.name}...`);
 
-            const rescue = db.getRescueById(animal.rescue_id || 1);
-            const portraitDataUrl = db.getImageAsDataUrl(animal.id);
-            const logoDataUrl = rescue ? db.getRescueLogoAsDataUrl(rescue.id) : null;
+            const { outputPath, templateConfig } = await generateCard({
+                animalId: animal.id,
+                rescueId: animal.rescue_id || 1,
+                templateId,
+            });
 
-            // Get stored attributes, or build from animal data as fallback
-            let traits = db.getAnimalAttributes(animal.id);
-            if (!traits || traits.length === 0) {
-                traits = [];
-                if (animal.breed) traits.push(animal.breed);
-                if (animal.age_long) traits.push(animal.age_long);
-                if (animal.size) traits.push(animal.size);
-                if (animal.gender) traits.push(animal.gender);
-                if (animal.shots) traits.push('Up to date on shots');
-                if (animal.housetrained) traits.push('Housetrained');
-                if (animal.kids === 1) traits.push('Good with kids');
-                if (animal.dogs === 1) traits.push('Good with dogs');
-                if (animal.cats === 1) traits.push('Good with cats');
-            }
-
-            const params = {
-                name: animal.name,
-                breed: animal.breed,
-                ageShort: animal.age_short,
-                ageLong: animal.age_long,
-                size: animal.size,
-                gender: animal.gender,
-                shots: animal.shots,
-                housetrained: animal.housetrained,
-                kids: animal.kids,
-                dogs: animal.dogs,
-                cats: animal.cats,
-                slug: animal.slug,
-                bio: animal.bio || '',
-                portrait: portraitDataUrl || '',
-                rescueName: rescue?.name || 'Paws Rescue League',
-                rescueWebsite: rescue?.website || 'pawsrescueleague.org',
-                logo: logoDataUrl || '',
-                // Add trait fields (up to 16)
-                trait1: traits[0] || '',
-                trait2: traits[1] || '',
-                trait3: traits[2] || '',
-                trait4: traits[3] || '',
-                trait5: traits[4] || '',
-                trait6: traits[5] || '',
-                trait7: traits[6] || '',
-                trait8: traits[7] || '',
-                trait9: traits[8] || '',
-                trait10: traits[9] || '',
-                trait11: traits[10] || '',
-                trait12: traits[11] || '',
-                trait13: traits[12] || '',
-                trait14: traits[13] || '',
-                trait15: traits[14] || '',
-                trait16: traits[15] || ''
-            };
-
-            const outputPath = await generateFromTemplate(template, params);
-
-            if (process.platform === 'win32') {
-                let templateConfig = null;
-                try {
-                    if (template.config) {
-                        templateConfig = typeof template.config === 'string'
-                            ? JSON.parse(template.config)
-                            : template.config;
-                    }
-                } catch (err) {
-                    console.log('[App] Could not load template config:', err.message);
-                }
-
+            if (api.platform === 'win32') {
                 return new Promise((resolve) => {
                     setPrintFilePath(outputPath);
                     setPrintTemplateConfig(templateConfig);
@@ -4560,7 +4351,7 @@ function App() {
                     setShowPrintSettings(true);
                 });
             } else {
-                const result = await ipcRenderer.invoke('open-in-gimp', outputPath);
+                const result = await api.app.openInGimp(outputPath);
                 if (!result.success) {
                     showToast('Could not launch GIMP. Is it installed?', 'error');
                 }
@@ -4573,7 +4364,7 @@ function App() {
     if (error) {
         const handleResetDb = async () => {
             if (!confirm('Delete the local database and start fresh? All saved animals, print profiles, and custom templates will be lost.')) return;
-            const result = await ipcRenderer.invoke('delete-database-and-reload');
+            const result = await api.app.deleteDatabaseAndReload();
             if (!result.success) alert(`Failed to reset database: ${result.error}`);
         };
         return html`

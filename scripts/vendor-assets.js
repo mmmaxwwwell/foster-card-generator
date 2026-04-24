@@ -28,6 +28,9 @@ const files = [
   ['codemirror/mode/css/css.js', 'codemirror/mode/css/css.js'],
   ['codemirror/mode/htmlmixed/htmlmixed.js', 'codemirror/mode/htmlmixed/htmlmixed.js'],
 
+  // Handlebars (UMD)
+  ['handlebars/dist/handlebars.min.js', 'handlebars/handlebars.min.js'],
+
   // CodeMirror addons
   ['codemirror/addon/hint/show-hint.js', 'codemirror/addon/hint/show-hint.js'],
   ['codemirror/addon/hint/show-hint.css', 'codemirror/addon/hint/show-hint.css'],

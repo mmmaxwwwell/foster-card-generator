@@ -15,6 +15,13 @@ const { scrapeAnimalList: scrapeListAdoptapet, buildShelterUrl: buildAdoptapetUr
 // Database module for print profiles
 const db = require('./app/db.js');
 
+// Topical IPC module registrations
+const ipcDb = require('./app/ipc-db.js');
+const ipcCardGen = require('./app/ipc-card-gen.js');
+const ipcFs = require('./app/ipc-fs.js');
+const ipcShell = require('./app/ipc-shell.js');
+const ipcQr = require('./app/ipc-qr.js');
+
 // Windows printing module
 let printWindows = null;
 if (process.platform === 'win32') {
@@ -37,8 +44,10 @@ function createWindow() {
         title: 'Foster Animals',
         icon: path.join(__dirname, 'src', 'logo.png'),
         webPreferences: {
-            nodeIntegration: true,
-            contextIsolation: false
+            nodeIntegration: false,
+            contextIsolation: true,
+            sandbox: true,
+            preload: path.join(__dirname, 'app', 'preload.js')
         }
     });
 
@@ -64,6 +73,13 @@ function createWindow() {
 app.whenReady().then(async () => {
     // Initialize database for print profiles
     await db.initializeAsync();
+
+    // Register topical IPC modules (narrow, named channels only).
+    ipcDb.register(ipcMain);
+    ipcCardGen.register(ipcMain);
+    ipcFs.register(ipcMain);
+    ipcShell.register(ipcMain);
+    ipcQr.register(ipcMain);
 
     createWindow();
 
