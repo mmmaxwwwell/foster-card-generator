@@ -112,6 +112,8 @@
           buildInputs = with pkgs; [
             wkhtmltopdf qrencode nodejs_22 chromium sqlite electron imagemagick
             wineWowPackages.stable winetricks winePackages.fonts mono
+            # CI security scanner parity — same tools as .github/workflows/ci.yml
+            trivy semgrep gitleaks osv-scanner actionlint
           ] ++ electronLibs;
           shellHook = ''
             unset ELECTRON_RUN_AS_NODE

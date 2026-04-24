@@ -25,7 +25,15 @@
     "test:scraper": "node test-scraper-integration.js",
     "test:scraper:local": "USE_LOCAL_FILE=true node test-scraper-integration.js",
     "test:scrape-adoptapet": "node test/scrape-url-adoptapet.test.js",
-    "test:e2e": "node --test test/e2e/flows.spec.js"
+    "test:e2e": "node --test test/e2e/flows.spec.js",
+    "security": "mkdir -p test-logs/security && npm run security:trivy && npm run security:semgrep && npm run security:gitleaks && npm run security:osv && npm run security:audit && npm run security:electronegativity",
+    "security:trivy": "trivy fs --format json --severity CRITICAL,HIGH --ignore-unfixed --output test-logs/security/trivy.json .",
+    "security:semgrep": "semgrep --json --config p/default --config p/javascript --config p/nodejs --config p/secrets --output test-logs/security/semgrep.json . || true",
+    "security:gitleaks": "gitleaks detect --report-format json --report-path test-logs/security/gitleaks.json --no-git || true",
+    "security:osv": "osv-scanner --format json --output test-logs/security/osv.json . || true",
+    "security:audit": "npm audit --json > test-logs/security/npm-audit.json 2>&1 || true",
+    "security:electronegativity": "npx --yes @doyensec/electronegativity -i . -o test-logs/security/electronegativity.sarif || true",
+    "security:snyk": "snyk test --severity-threshold=high --json > test-logs/security/snyk.json || true"
   },
   "license": "MIT",
   "description": "Desktop app for creating printable foster animal business cards and flyers",

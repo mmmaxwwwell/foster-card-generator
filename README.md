@@ -353,6 +353,20 @@ Something not working? Have an idea for a new feature? [Open an issue on GitHub]
 
 ---
 
+## CI Setup
+
+The GitHub Actions pipeline runs automatically on PRs and pushes to `main`. Most scanners require no setup, but Snyk needs an API token:
+
+| Secret | Required | How to get it |
+|--------|----------|---------------|
+| `SNYK_TOKEN` | For Snyk scans (optional) | [snyk.io](https://snyk.io) → sign in with GitHub → Account Settings → API Token. Free for public repos (Open Source plan). |
+
+**To add secrets**: GitHub repo → Settings → Secrets and variables → Actions → New repository secret.
+
+Without `SNYK_TOKEN`, the Snyk steps are skipped automatically. All other scanners (Trivy, OSV-Scanner, Semgrep, Gitleaks, CodeQL, OpenSSF Scorecard, Electronegativity, npm audit, Dependency Review) require no authentication and run on every PR. Results are posted to the repo's **Security → Code scanning** tab.
+
+---
+
 ## License
 
 MIT License

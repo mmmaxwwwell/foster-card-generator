@@ -1,0 +1,11 @@
+[extend]
+useDefault = true
+
+[allowlist]
+paths = [
+  '''dist/''',
+  '''example page/''',
+  '''test-logs/''',
+  '''node_modules/''',
+  '''app/resources/vendor/''',
+]
