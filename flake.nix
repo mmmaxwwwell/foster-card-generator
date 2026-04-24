@@ -30,7 +30,7 @@
           version = "1.0.0";
           src = ./.;
 
-          npmDepsHash = "sha256-2zmJq/ETrELcZFcynQZuRGr00IsgSpEicW8imPC7j5E=";
+          npmDepsHash = "sha256-h0iXQetWHiSm+21+IYe0YObzN8/ycXYvwwvTsRPHa14=";
 
           npmFlags = [ "--ignore-scripts" ];
           dontNpmBuild = true;
