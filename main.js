@@ -51,8 +51,9 @@ function createWindow() {
         }
     });
 
-    // Maximize and show when ready
-    mainWindow.once('ready-to-show', () => {
+    // Maximize and show once the page has loaded. Not 'ready-to-show': on
+    // native Wayland a hidden window never paints, so that event never fires.
+    mainWindow.webContents.once('did-finish-load', () => {
         mainWindow.maximize();
         mainWindow.show();
     });
