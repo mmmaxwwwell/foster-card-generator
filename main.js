@@ -450,15 +450,16 @@ ipcMain.handle('print-image', async (event, filePath, options = {}) => {
                 console.log('[Main] Using calibration:', calibration);
             }
 
-            // Build border calibration object (0 is a valid value)
+            // Build border calibration object. 0 is a measurement; null is a side
+            // not measured, which must stay null (as 0 it would shift the page 5mm).
             let borderCalibration = null;
-            if (options.border_top !== null || options.border_right !== null ||
-                options.border_bottom !== null || options.border_left !== null) {
+            if (options.border_top != null || options.border_right != null ||
+                options.border_bottom != null || options.border_left != null) {
                 borderCalibration = {
-                    top: options.border_top || 0,
-                    right: options.border_right || 0,
-                    bottom: options.border_bottom || 0,
-                    left: options.border_left || 0
+                    top: options.border_top ?? null,
+                    right: options.border_right ?? null,
+                    bottom: options.border_bottom ?? null,
+                    left: options.border_left ?? null
                 };
                 console.log('[Main] Using border calibration:', borderCalibration);
             }

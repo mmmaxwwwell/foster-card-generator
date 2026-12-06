@@ -165,9 +165,11 @@ Using a ruler, measure the distances between the dots in millimeters:
 
 #### Step 4: Edge Calibration
 
-To ensure cards align with the Avery 8471 template boundaries:
+Most printers place the page a millimetre or two off centre. The back of a card is printed after the sheet is flipped, so that offset shows up twice between front and back. Edge calibration moves the page back to where it belongs, on Avery 8471 and plain paper alike:
 1. Measure the white space from the paper edge to the printed border on each side
 2. Enter the **Top**, **Right**, **Bottom**, and **Left** edge measurements
+
+The offset can differ between paper trays and paper types, so calibrate on the paper and tray you'll print on, and keep a profile for each.
 
 #### Step 5: Save
 

@@ -181,6 +181,8 @@ jobs:
         run: npm ci
       - name: Build unpacked Linux app
         run: npm run build:linux -- --dir
+      - name: Run print calibration tests
+        run: npm run test:print-calibration
       - name: Run E2E tests
         run: |
           xvfb-run -a --server-args="-screen 0 1280x720x24" \

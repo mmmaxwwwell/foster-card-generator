@@ -26,6 +26,7 @@
     "test:scraper:local": "USE_LOCAL_FILE=true node test-scraper-integration.js",
     "test:scrape-adoptapet": "node test/scrape-url-adoptapet.test.js",
     "test:e2e": "node --test test/e2e/flows.spec.js",
+    "test:print-calibration": "node --test test/print-calibration.test.js",
     "security": "mkdir -p test-logs/security && npm run security:trivy && npm run security:semgrep && npm run security:gitleaks && npm run security:osv && npm run security:audit && npm run security:electronegativity",
     "security:trivy": "trivy fs --format json --severity CRITICAL,HIGH --ignore-unfixed --output test-logs/security/trivy.json .",
     "security:semgrep": "semgrep --json --config p/default --config p/javascript --config p/nodejs --config p/secrets --output test-logs/security/semgrep.json . || true",

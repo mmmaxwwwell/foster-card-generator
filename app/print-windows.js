@@ -87,20 +87,54 @@ function getCalibrationFromProfile(profile) {
 }
 
 /**
+ * Where the printer puts the page along one axis, from the calibration page.
+ *
+ * The printer is modelled as paper = scale * file + offset (px). `scale` comes
+ * from the dot square; `offset` from the border, whose outer edges are drawn
+ * BORDER_INSET_MM in from each side. The person measures the white space from
+ * each paper edge to the border: with both sides, the border's printed middle
+ * against the page middle gives the offset; with one side, that side alone.
+ *
+ * @param {number} pagePx - Page length on this axis, in px
+ * @param {number} scale - Printer scale on this axis (printed / intended)
+ * @param {number|null} nearMm - Measured white space at the left/top edge
+ * @param {number|null} farMm - Measured white space at the right/bottom edge
+ * @returns {number} - Printer offset in px (positive: toward right/bottom)
+ */
+function printerOffsetPx(pagePx, scale, nearMm, farMm) {
+    const has = (v) => typeof v === 'number' && Number.isFinite(v);
+    const insetPx = mmToPixels(BORDER_INSET_MM);
+    if (has(nearMm) && has(farMm)) {
+        const printedMiddle = (mmToPixels(nearMm) + pagePx - mmToPixels(farMm)) / 2;
+        return printedMiddle - scale * (pagePx / 2);
+    }
+    if (has(nearMm)) {
+        return mmToPixels(nearMm) - scale * insetPx;
+    }
+    if (has(farMm)) {
+        return (pagePx - mmToPixels(farMm)) - scale * (pagePx - insetPx);
+    }
+    return 0;
+}
+
+/**
  * Apply calibration and border adjustments to a PNG image
  *
- * The calibration system works as follows:
- * 1. Scale calibration: If the printer prints at wrong size (e.g., 98mm instead of 100mm),
- *    we scale the image to compensate (e.g., multiply by 100/98 = 1.0204)
- * 2. Border calibration: If the printer adds margins, we need to:
- *    - Reduce the effective printable area
- *    - Position our content to account for the printer's margins
+ * The printed calibration page tells us how this printer maps the file onto
+ * the paper: the dot square gives its scale, the border its offset (see
+ * printerOffsetPx). We pre-distort the page by the inverse of that mapping, so
+ * the printer lands every pixel where the template put it, measured from the
+ * paper's edges. Cards rely on this: the back is printed after the sheet is
+ * flipped, so any offset left in shows up twice between front and back.
+ *
+ * The output is always exactly one page at PRINT_DPI; whatever the shift
+ * pushes past the paper's edge is cropped.
  *
  * @param {string} inputPath - Path to the source PNG image
  * @param {string} outputPath - Path for the processed PNG
  * @param {object} options - Processing options
  * @param {object} options.calibration - { ab, bc, cd, da } raw measurements or { scaleX, scaleY }
- * @param {object} options.borderCalibration - { top, right, bottom, left } in mm
+ * @param {object} options.borderCalibration - { top, right, bottom, left } in mm; null for a side not measured
  * @param {number} options.pageWidthInches - Page width in inches (from template config)
  * @param {number} options.pageHeightInches - Page height in inches (from template config)
  * @returns {Promise<string>} - Path to the processed PNG
@@ -109,37 +143,29 @@ async function applyCalibrationToPng(inputPath, outputPath, options = {}) {
     console.log('[PrintWindows] Processing PNG with calibration:', inputPath);
     console.log('[PrintWindows] Output:', outputPath);
 
-    // Determine page dimensions from options or source image
-    // The template config should specify the page size
-    let targetPageWidthPx, targetPageHeightPx;
+    const metadata = await sharp(inputPath).metadata();
+    console.log('[PrintWindows] Source image:', metadata.width, 'x', metadata.height, 'px');
+
+    let pageWidthPx, pageHeightPx;
     if (options.pageWidthInches && options.pageHeightInches) {
-        targetPageWidthPx = Math.round(options.pageWidthInches * PRINT_DPI);
-        targetPageHeightPx = Math.round(options.pageHeightInches * PRINT_DPI);
+        pageWidthPx = Math.round(options.pageWidthInches * PRINT_DPI);
+        pageHeightPx = Math.round(options.pageHeightInches * PRINT_DPI);
         console.log(`[PrintWindows] Using template page size: ${options.pageWidthInches}" x ${options.pageHeightInches}"`);
     } else {
-        // Fall back to reading the source image dimensions
-        // The source image is already generated at the correct size by generate-card-cli.js
-        const sourceMetadata = await sharp(inputPath).metadata();
-        targetPageWidthPx = sourceMetadata.width;
-        targetPageHeightPx = sourceMetadata.height;
+        // The generator already renders at page size and PRINT_DPI.
+        pageWidthPx = metadata.width;
+        pageHeightPx = metadata.height;
         console.log('[PrintWindows] Using source image dimensions as page size');
     }
-    console.log(`[PrintWindows] Target page size: ${targetPageWidthPx} x ${targetPageHeightPx} px`);
+    console.log(`[PrintWindows] Target page size: ${pageWidthPx} x ${pageHeightPx} px`);
 
-    // Get calibration scale factors
+    // calculateCalibration's scale is expected / measured: what to enlarge by.
     let calibrationScaleX = 1;
     let calibrationScaleY = 1;
-
     if (options.calibration) {
-        let calibData = options.calibration;
-        // If we have raw measurements, calculate scales
+        const calibData = options.calibration;
         if (calibData.ab && calibData.bc && calibData.cd && calibData.da) {
-            const calc = calculateCalibration({
-                ab: calibData.ab,
-                bc: calibData.bc,
-                cd: calibData.cd,
-                da: calibData.da
-            });
+            const calc = calculateCalibration(calibData);
             calibrationScaleX = calc.scaleX;
             calibrationScaleY = calc.scaleY;
         } else if (calibData.scaleX && calibData.scaleY) {
@@ -149,121 +175,54 @@ async function applyCalibrationToPng(inputPath, outputPath, options = {}) {
         console.log('[PrintWindows] Calibration scales: X=', calibrationScaleX.toFixed(4), ', Y=', calibrationScaleY.toFixed(4));
     }
 
-    // Calculate border offsets in pixels
-    // The user measures the white space between paper edge and the black border
-    // Expected value is BORDER_INSET_MM (5mm). If they measure more, printer adds margin.
-    // If they measure less, printer cuts into the margin.
-    // We calculate the printer's actual margin: measured - expected = printer's extra margin
-    // A positive value means the printer adds margin, negative means it clips.
-    let borderTopPx = 0;
-    let borderRightPx = 0;
-    let borderBottomPx = 0;
-    let borderLeftPx = 0;
-
+    let offsetXPx = 0;
+    let offsetYPx = 0;
     if (options.borderCalibration) {
         const bc = options.borderCalibration;
-        // Convert measured white space to compensation offset
-        // Formula: compensation = expected - measured
-        // If user measures 7mm and expected is 5mm, printer adds 2mm margin -> we shift content 2mm TOWARD that edge
-        // If user measures 3mm and expected is 5mm, printer clips 2mm -> we shift content 2mm AWAY from that edge
-        // A positive compensation means we need to shift content toward that edge (printer added margin)
-        // A negative compensation means we need to shift content away from that edge (printer clipped)
-        const topCompensation = (bc.top !== null && bc.top !== undefined) ? (BORDER_INSET_MM - bc.top) : 0;
-        const rightCompensation = (bc.right !== null && bc.right !== undefined) ? (BORDER_INSET_MM - bc.right) : 0;
-        const bottomCompensation = (bc.bottom !== null && bc.bottom !== undefined) ? (BORDER_INSET_MM - bc.bottom) : 0;
-        const leftCompensation = (bc.left !== null && bc.left !== undefined) ? (BORDER_INSET_MM - bc.left) : 0;
-
-        borderTopPx = mmToPixels(topCompensation);
-        borderRightPx = mmToPixels(rightCompensation);
-        borderBottomPx = mmToPixels(bottomCompensation);
-        borderLeftPx = mmToPixels(leftCompensation);
+        offsetXPx = printerOffsetPx(pageWidthPx, 1 / calibrationScaleX, bc.left, bc.right);
+        offsetYPx = printerOffsetPx(pageHeightPx, 1 / calibrationScaleY, bc.top, bc.bottom);
         console.log('[PrintWindows] Border calibration - measured (mm):', bc);
-        console.log('[PrintWindows] Border calibration - expected inset:', BORDER_INSET_MM, 'mm');
-        console.log('[PrintWindows] Border calibration - compensation (mm): top=', topCompensation, ', right=', rightCompensation,
-                    ', bottom=', bottomCompensation, ', left=', leftCompensation);
-        console.log('[PrintWindows] Border calibration - compensation (px): top=', borderTopPx, ', right=', borderRightPx,
-                    ', bottom=', borderBottomPx, ', left=', borderLeftPx);
+        console.log('[PrintWindows] Printer offset (px): x=', offsetXPx.toFixed(1), ', y=', offsetYPx.toFixed(1));
     }
 
-    // Read the source image
-    const sourceImage = sharp(inputPath);
-    const metadata = await sourceImage.metadata();
-    console.log('[PrintWindows] Source image:', metadata.width, 'x', metadata.height, 'px');
-
-    // Scale calibration explanation:
-    // - If printer prints 98mm when we expect 100mm, scaleX = 100/98 = 1.0204
-    // - This means the printer shrinks by ~2%
-    // - To compensate, we make our image larger by ~2% so when printer shrinks it, output is correct
-    //
-    // The source image is designed to fill the page area at the specified DPI.
-    // We apply calibration scaling to pre-compensate for printer distortion.
-    // Border calibration only affects POSITION, not size.
-
-    // Calculate scale to fit source image to page while maintaining aspect ratio
-    const fitScaleX = targetPageWidthPx / metadata.width;
-    const fitScaleY = targetPageHeightPx / metadata.height;
-    const fitScale = Math.min(fitScaleX, fitScaleY);
-
-    // Apply calibration scaling on top of fit scaling
-    // If scaleX > 1, printer shrinks output, so we make image larger
+    // Inverse of paper = file / calibrationScale + offset:
+    // file = calibrationScale * (paper - offset).
+    const fitScale = Math.min(pageWidthPx / metadata.width, pageHeightPx / metadata.height);
     const scaledWidth = Math.round(metadata.width * fitScale * calibrationScaleX);
     const scaledHeight = Math.round(metadata.height * fitScale * calibrationScaleY);
+    const shiftX = Math.round(-calibrationScaleX * offsetXPx);
+    const shiftY = Math.round(-calibrationScaleY * offsetYPx);
+    console.log('[PrintWindows] Scaled image size:', scaledWidth, 'x', scaledHeight, 'px, placed at', shiftX, ',', shiftY);
 
-    console.log('[PrintWindows] Fit scale:', fitScale.toFixed(4));
-    console.log('[PrintWindows] Scaled image size (with calibration):', scaledWidth, 'x', scaledHeight, 'px');
+    // Crop what falls off the page, then lay the rest on a white page.
+    const cropLeft = Math.max(0, -shiftX);
+    const cropTop = Math.max(0, -shiftY);
+    const placeLeft = Math.max(0, shiftX);
+    const placeTop = Math.max(0, shiftY);
+    const visibleWidth = Math.min(scaledWidth - cropLeft, pageWidthPx - placeLeft);
+    const visibleHeight = Math.min(scaledHeight - cropTop, pageHeightPx - placeTop);
 
-    // Ensure the scaled image doesn't exceed page dimensions
-    // (this could happen with extreme calibration values)
-    const finalWidth = Math.min(scaledWidth, targetPageWidthPx);
-    const finalHeight = Math.min(scaledHeight, targetPageHeightPx);
-
-    if (finalWidth !== scaledWidth || finalHeight !== scaledHeight) {
-        console.log('[PrintWindows] Clamped to page size:', finalWidth, 'x', finalHeight, 'px');
+    const page = sharp({
+        create: { width: pageWidthPx, height: pageHeightPx, channels: 3, background: { r: 255, g: 255, b: 255 } }
+    });
+    const layers = [];
+    if (visibleWidth > 0 && visibleHeight > 0) {
+        const scaled = await sharp(inputPath)
+            .flatten({ background: { r: 255, g: 255, b: 255 } })
+            .resize(scaledWidth, scaledHeight, { fit: 'fill' })
+            .png()
+            .toBuffer();
+        const visible = await sharp(scaled)
+            .extract({ left: cropLeft, top: cropTop, width: visibleWidth, height: visibleHeight })
+            .png()
+            .toBuffer();
+        layers.push({ input: visible, left: placeLeft, top: placeTop });
     }
 
-    // Border calibration: shift content position to compensate for printer margins
-    //
-    // borderLeftPx = (expected - measured) in pixels
-    //   - If user measures 7mm (expected 5mm): borderLeftPx = -2mm worth of pixels (negative)
-    //     This means printer ADDS left margin, so we shift content LEFT
-    //   - If user measures 3mm (expected 5mm): borderLeftPx = +2mm worth of pixels (positive)
-    //     This means printer CLIPS left edge, so we shift content RIGHT (add left padding)
-    //
-    // To shift content LEFT: reduce left padding (but can't go negative, so we're limited)
-    // To shift content RIGHT: increase left padding
-    //
-    // Since we start at 0 padding for a full-page image, we can only shift RIGHT by adding padding.
-    // To shift LEFT, we'd need to crop, but that loses content. Instead, we accept the limitation
-    // that we can only compensate for printers that CLIP (not ones that add margins).
-    //
-    // Actually, for printers that ADD margins: we put content at 0,0 and let the printer's
-    // margin push it inward. No compensation needed in the file itself.
-    // For printers that CLIP: we add padding to push content away from the clipped edge.
-
-    // If compensation is positive (printer clips that edge), add padding to protect content
-    // If compensation is negative (printer adds margin), use 0 padding - printer handles it
-    const leftPad = Math.max(0, borderLeftPx);
-    const topPad = Math.max(0, borderTopPx);
-    const rightPad = Math.max(0, borderRightPx);
-    const bottomPad = Math.max(0, borderBottomPx);
-
-    console.log('[PrintWindows] Border compensation (px): left=', borderLeftPx, ', right=', borderRightPx,
-                ', top=', borderTopPx, ', bottom=', borderBottomPx);
-    console.log('[PrintWindows] Padding: left=', leftPad, ', top=', topPad, ', right=', rightPad, ', bottom=', bottomPad);
-
-    // Process the image - resize to final dimensions, then add any necessary padding
-    await sharp(inputPath)
-        .resize(finalWidth, finalHeight, {
-            fit: 'fill',
-            withoutEnlargement: false
-        })
-        .extend({
-            top: topPad,
-            left: leftPad,
-            right: rightPad,
-            bottom: bottomPad,
-            background: { r: 255, g: 255, b: 255, alpha: 1 }
-        })
+    // printPng sizes the page from the PNG's DPI, so it must stay PRINT_DPI.
+    await page
+        .composite(layers)
+        .withMetadata({ density: PRINT_DPI })
         .png()
         .toFile(outputPath);
 

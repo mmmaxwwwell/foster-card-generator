@@ -2052,10 +2052,10 @@ function PrintSettingsModal({ isOpen, onClose, filePath, onPrintComplete, templa
                 calibration_bc: profile?.calibration_bc || null,
                 calibration_cd: profile?.calibration_cd || null,
                 calibration_da: profile?.calibration_da || null,
-                border_top: profile?.border_top || null,
-                border_right: profile?.border_right || null,
-                border_bottom: profile?.border_bottom || null,
-                border_left: profile?.border_left || null,
+                border_top: profile?.border_top ?? null,
+                border_right: profile?.border_right ?? null,
+                border_bottom: profile?.border_bottom ?? null,
+                border_left: profile?.border_left ?? null,
                 // Pass template page dimensions for correct sizing
                 pageWidthInches: effectiveTemplateConfig?.pageWidthInches,
                 pageHeightInches: effectiveTemplateConfig?.pageHeightInches
