@@ -28,7 +28,7 @@ jobs:
         run: npm ci --ignore-scripts
 
       - name: Trivy filesystem scan
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
           scan-ref: .
@@ -45,7 +45,7 @@ jobs:
           category: trivy
 
       - name: Trivy SBOM (CycloneDX)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
           scan-ref: .
@@ -210,7 +210,7 @@ jobs:
       - name: Smoke-test portable .exe
         shell: bash
         run: |
-          EXE=$(ls dist/*portable*.exe | head -n1)
+          EXE=$(find dist -maxdepth 1 -name '*portable*.exe' | head -n1)
           node test/smoke-artifact.js "$EXE"
       - name: Upload Windows debug build
         if: always()

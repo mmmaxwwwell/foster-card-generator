@@ -34,7 +34,7 @@ jobs:
       - name: Smoke-test portable .exe
         shell: bash
         run: |
-          EXE=$(ls dist/*portable*.exe | head -n1)
+          EXE=$(find dist -maxdepth 1 -name '*portable*.exe' | head -n1)
           echo "Smoke-testing: $EXE"
           node test/smoke-artifact.js "$EXE"
 
@@ -106,7 +106,7 @@ jobs:
 
       - name: Smoke-test AppImage
         run: |
-          APPIMAGE=$(ls dist/*.AppImage | head -n1)
+          APPIMAGE=$(find dist -maxdepth 1 -name '*.AppImage' | head -n1)
           chmod +x "$APPIMAGE"
           echo "Smoke-testing: $APPIMAGE"
           xvfb-run -a --server-args="-screen 0 1280x720x24" \
@@ -114,7 +114,7 @@ jobs:
 
       - name: Smoke-test .deb
         run: |
-          DEB=$(ls dist/*.deb | head -n1)
+          DEB=$(find dist -maxdepth 1 -name '*.deb' | head -n1)
           echo "Installing: $DEB"
           sudo apt-get install -y "./$DEB"
           BIN=$(command -v foster-card-generator || echo "/opt/Foster Card Generator/foster-card-generator")
