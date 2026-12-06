@@ -75,19 +75,20 @@ jobs:
           sarif_file: osv-results.sarif
           category: osv-scanner
 
+      # semgrep-action@v1 is deprecated and its Semgrep can't parse the
+      # registry's current rules; run the CLI instead.
       - name: Semgrep
-        uses: semgrep/semgrep-action@v1
         continue-on-error: true
-        with:
-          config: >-
-            p/default
-            p/javascript
-            p/nodejs
-            p/secrets
-          generateSarif: "1"
+        run: >-
+          pipx run semgrep scan
+          --config p/default
+          --config p/javascript
+          --config p/nodejs
+          --config p/secrets
+          --sarif --output semgrep.sarif
 
       - name: Upload Semgrep SARIF
-        if: always()
+        if: always() && hashFiles('semgrep.sarif') != ''
         uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: semgrep.sarif
@@ -105,8 +106,16 @@ jobs:
         run: npm audit --audit-level=high
         continue-on-error: true
 
+      # A step's own env isn't visible to its if:, so test for the token
+      # once here rather than exposing it to the whole job.
+      - name: Check for Snyk token
+        id: snyk
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: echo "enabled=$([ -n "$SNYK_TOKEN" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
       - name: Snyk (open source)
-        if: env.SNYK_TOKEN != ''
+        if: steps.snyk.outputs.enabled == 'true'
         env:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
         uses: snyk/actions/node@master
@@ -115,16 +124,14 @@ jobs:
           args: --severity-threshold=high --sarif-file-output=snyk.sarif
 
       - name: Upload Snyk SARIF
-        if: always() && env.SNYK_TOKEN != ''
-        env:
-          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        if: always() && hashFiles('snyk.sarif') != ''
         uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: snyk.sarif
           category: snyk
 
       - name: Snyk monitor (main only)
-        if: github.ref == 'refs/heads/main' && env.SNYK_TOKEN != ''
+        if: github.ref == 'refs/heads/main' && steps.snyk.outputs.enabled == 'true'
         env:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
         uses: snyk/actions/node@master
